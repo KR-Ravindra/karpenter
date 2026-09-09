@@ -73,6 +73,7 @@ func (d *Drift) ComputeCommands(ctx context.Context, disruptionBudgetMapping map
 	// Prioritize empty candidates since we want them to get priority over non-empty candidates if the budget is constrained.
 	// Disrupting empty candidates first also helps reduce the overall churn because if a non-empty candidate is disrupted first,
 	// the pods from that node can reschedule on the empty nodes and will need to move again when those nodes get disrupted.
+	var schedulableCandidates []*Candidate
 	for _, candidate := range slices.Concat(emptyCandidates, nonEmptyCandidates) {
 		// If the disruption budget doesn't allow this candidate to be disrupted,
 		// continue to the next candidate. We don't need to decrement any budget
@@ -95,16 +96,34 @@ func (d *Drift) ComputeCommands(ctx context.Context, disruptionBudgetMapping map
 			continue
 		}
 
-		cmd := Command{
-			Candidates:          []*Candidate{candidate},
-			Replacements:        replacementsFromNodeClaims(results.NewNodeClaims...),
-			Results:             results,
-			PoolDisruptionCosts: computePoolDisruptionCosts([]*Candidate{candidate}),
-		}
-		return []Command{cmd}, nil
-
+		// Candidate is schedulable, add to the batch
+		schedulableCandidates = append(schedulableCandidates, candidate)
 	}
-	return []Command{}, nil
+
+	// If no schedulable candidates were found, return empty
+	if len(schedulableCandidates) == 0 {
+		return []Command{}, nil
+	}
+
+	// After collecting all schedulable candidates, simulate scheduling for all of them together
+	// This is necessary because we need to create replacement NodeClaims for all of their pods at once
+	// We use the results from the last candidate in the batch
+	results, err := SimulateScheduling(ctx, d.kubeClient, d.cluster, d.provisioner, d.clock, d.recorder, nil, schedulableCandidates[0])
+	if err != nil {
+		// if a candidate is now deleting, just retry
+		if errors.Is(err, errCandidateDeleting) {
+			return []Command{}, nil
+		}
+		return []Command{}, err
+	}
+
+	cmd := Command{
+		Candidates:          schedulableCandidates,
+		Replacements:        replacementsFromNodeClaims(results.NewNodeClaims...),
+		Results:             results,
+		PoolDisruptionCosts: computePoolDisruptionCosts(schedulableCandidates),
+	}
+	return []Command{cmd}, nil
 }
 
 func (d *Drift) Reason() v1.DisruptionReason {
